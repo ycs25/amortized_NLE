@@ -1,0 +1,12 @@
+# Python
+_pycache_/
+
+# VS Code
+.vscode/
+
+# Project specific
+archive/
+data/
+model/
+
+.editorconfig
