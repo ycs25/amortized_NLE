@@ -11,10 +11,11 @@ from utility import sample_uniform_simplex, extract_multi_horizon_pairs
 
 def _simulate_and_extract_job(args: Tuple) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """
-    单条轨迹模拟与连续多尺度状态对抽取任务:
-    1. 在 EM 内部使用细颗粒微元步长 sim_dt 进行稳定数值积分
-    2. 从非平衡态初始分布 x_0 ~ Unif(Simplex) 出发
-    3. 连续采样步幅倍率 m (支持浮点 log_uniform)，提取跨度 tau = m * base_dt 的状态对
+    Simulate one trajectory and extract continuous multiscale state pairs:
+    1. Use the fine-grained sim_dt step in the EM integrator for stable integration.
+    2. Start from the non-equilibrium x_0 ~ Uniform(Simplex) distribution.
+    3. Continuously sample stride multiplier m (including floating-point log-uniform values)
+       and extract pairs with time span tau = m * base_dt.
     """
     (
         theta_drift,
@@ -30,20 +31,20 @@ def _simulate_and_extract_job(args: Tuple) -> Tuple[np.ndarray, np.ndarray, np.n
         seed
     ) = args
 
-    # 确保多进程下每个 worker 拥有独立的随机流
+    # Each worker has independent randon flow under multi-process
     if seed is not None:
         np.random.seed(seed)
 
-    # 1. 初始化 SDE 模拟器
+    # 1. Initialize SDE simulator
     sim = DirichletDiffusionSimulator(
         theta=theta_drift,
         alpha=np.array(alpha_vec, dtype=np.float64)
     )
 
-    # 2. 采样非平衡态初始点 x_0 ~ Dirichlet(1, ..., 1)
+    # 2. Sample unsteady state initial points x_0 ~ Dirichlet(1, ..., 1)
     start_x = sample_uniform_simplex(sim.dimension)
 
-    # 3. 内部高精度 EM 数值积分模拟
+    # 3. High accuracy numerical integration with EM simulator
     X_traj, _, _, _ = sim.simulate(
         trange=trange,
         dt=sim_dt,
@@ -52,7 +53,7 @@ def _simulate_and_extract_job(args: Tuple) -> Tuple[np.ndarray, np.ndarray, np.n
         return_triplets=False
     )
 
-    # 4. 从轨迹中连续抽取跨度为 tau = m * base_dt 的多尺度样本对
+    # 4. Draw sample pairs with continous time span tau = m * base_dt from trajectory
     x_t, x_next, tau = extract_multi_horizon_pairs(
         X_traj=X_traj,
         dt=sim_dt,
@@ -63,7 +64,7 @@ def _simulate_and_extract_job(args: Tuple) -> Tuple[np.ndarray, np.ndarray, np.n
         base_dt=base_dt
     )
 
-    # 5. 组装对应的参数向量 theta = [theta_drift, alpha_1, ..., alpha_d]
+    # 5. Assemble paramter vector: theta = [theta_drift, alpha_1, ..., alpha_d]
     full_theta = np.concatenate([[theta_drift], alpha_vec]).astype(np.float32)
     theta_mat = np.tile(full_theta, (len(tau), 1))
 
@@ -91,10 +92,12 @@ def generate_sbi_dataset(
     dtype: type = np.float32
 ):
     """
-    SBI 架构专用多尺度连续数据集生成器:
-    - 解绑旧 preproc.py，完全复用 utility.py 核心组件
-    - 支持连续浮点步幅倍率 m (如 m in [1.0, 50.0]) 与 log_uniform 采样
-    - 默认覆盖 tau in [0.01, 0.50]，使模型直接学习跨尺度转移密度，无需高开销扩散桥
+    Generate a continuous multiscale dataset for the SBI architecture:
+    - Decoupled from preproc.py and built entirely from utility.py components.
+    - Supports continuous floating-point stride multipliers m (for example, [1.0, 50.0])
+      and log-uniform sampling.
+    - Covers tau in [0.01, 0.50] by default so the model learns cross-scale transition
+      densities directly without an expensive diffusion bridge.
     """
     os.makedirs(os.path.dirname(os.path.abspath(save_path)), exist_ok=True)
     rng = np.random.default_rng(seed)
@@ -104,25 +107,25 @@ def generate_sbi_dataset(
     max_tau = max_stride * base_dt
 
     print("\n" + "=" * 68)
-    print("      SBI Amortized NLE: 连续参数 & 连续多跨度 SDE 数据集生成")
+    print("      SBI Amortized NLE: Continuous Parameters and Multiscale SDE Dataset Generation")
     print("=" * 68)
-    print(f"过程维度 d                : {dimension}")
-    print(f"独立轨迹数 (Trajectories) : {num_trajectories:,}")
-    print(f"每条轨迹采样对数 (Pairs)  : {pairs_per_traj}")
-    print(f"最终样本总量 (Total Pairs): {total_pairs:,}")
-    print("参数先验分布:")
-    print(f"  - theta_drift           : [{theta_prior[0]}, {theta_prior[1]}] ({theta_sampling})")
-    print(f"  - alpha (每维)          : [{alpha_prior[0]}, {alpha_prior[1]}] ({alpha_sampling})")
-    print("时间尺度与连续步幅机制:")
-    print(f"  - EM 内部积分步长 (sim_dt): {sim_dt}")
-    print(f"  - 参考基准步长 (base_dt)  : {base_dt}")
-    print(f"  - 轨迹总时长 (T)          : {trange[1] - trange[0]}")
-    print(f"  - 连续步幅倍率 m 范围     : [{min_stride}, {max_stride}] (float)")
-    print(f"  - 观测时间跨度 tau        : [{min_tau:.4f}, {max_tau:.4f}] ({stride_sampling})")
-    print(f"保存路径                  : {save_path}")
+    print(f"Process dimension d          : {dimension}")
+    print(f"Independent trajectories     : {num_trajectories:,}")
+    print(f"Pairs per trajectory         : {pairs_per_traj}")
+    print(f"Total pairs                  : {total_pairs:,}")
+    print("Parameter priors:")
+    print(f"  - theta_drift              : [{theta_prior[0]}, {theta_prior[1]}] ({theta_sampling})")
+    print(f"  - alpha (per dimension)    : [{alpha_prior[0]}, {alpha_prior[1]}] ({alpha_sampling})")
+    print("Time scales and continuous strides:")
+    print(f"  - EM integration step sim_dt: {sim_dt}")
+    print(f"  - Reference step base_dt   : {base_dt}")
+    print(f"  - Trajectory duration T    : {trange[1] - trange[0]}")
+    print(f"  - Continuous stride range m: [{min_stride}, {max_stride}] (float)")
+    print(f"  - Observation span tau     : [{min_tau:.4f}, {max_tau:.4f}] ({stride_sampling})")
+    print(f"Save path                    : {save_path}")
     print("=" * 68 + "\n")
 
-    # 1. 生成连续参数与独立子种子
+    # 1. Generate continuous parameters and random seeds
     tasks: List[Tuple] = []
     worker_seeds = rng.integers(0, 2**31 - 1, size=num_trajectories)
 
@@ -151,7 +154,7 @@ def generate_sbi_dataset(
             int(worker_seeds[i])
         ))
 
-    # 2. 多进程并行数值积分与样本抽取
+    # 2. Multi-process simulation & extraction
     x_t_list, x_next_list, theta_list, tau_list = [], [], [], []
 
     with ProcessPoolExecutor(max_workers=max_workers) as executor:
@@ -161,7 +164,7 @@ def generate_sbi_dataset(
             desc="Simulating & Extracting"
         ))
 
-    # 3. 聚合结果
+    # 3. Aggregate the results
     for x_t_item, x_next_item, theta_item, tau_item in results:
         x_t_list.append(x_t_item)
         x_next_list.append(x_next_item)
@@ -174,7 +177,7 @@ def generate_sbi_dataset(
     Tau = np.concatenate(tau_list, axis=0).astype(dtype)
     Log_Tau = np.log(np.maximum(Tau, 1e-8)).astype(dtype)
 
-    # 4. 保存压缩格式（附带完整元数据供 train / benchmark 自动读取）
+    # 4. Save in compressed format with metadata for the training and benchmark pipelines.
     np.savez_compressed(
         save_path,
         x_t=X_t,
@@ -193,29 +196,29 @@ def generate_sbi_dataset(
 
     file_size_mb = os.path.getsize(save_path) / (1024 * 1024)
     print("\n" + "=" * 68)
-    print("SBI 数据集生成完毕!")
-    print(f"x_t 矩阵形状       : {X_t.shape}")
-    print(f"x_next 矩阵形状    : {X_next.shape}")
-    print(f"theta 矩阵形状     : {Theta.shape}")
-    print(f"tau 矩阵形状       : {Tau.shape} (范围: [{np.min(Tau):.4f}, {np.max(Tau):.4f}])")
-    print(f"文件大小           : {file_size_mb:.2f} MB")
+    print("SBI dataset generated successfully!")
+    print(f"x_t shape          : {X_t.shape}")
+    print(f"x_next shape       : {X_next.shape}")
+    print(f"theta shape        : {Theta.shape}")
+    print(f"tau shape          : {Tau.shape} (range: [{np.min(Tau):.4f}, {np.max(Tau):.4f}])")
+    print(f"File size          : {file_size_mb:.2f} MB")
     print("=" * 68 + "\n")
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="SBI 多尺度连续步幅 SDE 数据集生成器")
-    parser.add_argument("--num_trajectories", type=int, default=50000, help="模拟轨迹总数 (默认: 50000)")
-    parser.add_argument("--pairs_per_traj", type=int, default=200, help="每条轨迹抽取的样本对数 (默认: 200, 总计 10M 对)")
-    parser.add_argument("--dimension", type=int, default=3, help="Simplex 状态维度 (默认: 3)")
-    parser.add_argument("--sim_dt", type=float, default=0.005, help="EM 内部微元积分步长 (默认: 0.005，兼顾高精度与连续步幅对齐)")
-    parser.add_argument("--base_dt", type=float, default=0.01, help="参考观测单位步长 (默认: 0.01)")
-    parser.add_argument("--t_end", type=float, default=6.0, help="模拟轨迹时长 T (默认: 6.0)")
-    parser.add_argument("--min_stride", type=float, default=1.0, help="最小连续步幅倍率 m_min (默认: 1.0 -> tau=0.01)")
-    parser.add_argument("--max_stride", type=float, default=50.0, help="最大连续步幅倍率 m_max (默认: 50.0 -> tau=0.50)")
-    parser.add_argument("--stride_sampling", type=str, default="log_uniform", choices=["uniform", "log_uniform"], help="跨度抽样分布")
-    parser.add_argument("--save_path", type=str, default="data/dirichlet_sde_sbi.npz", help="输出 npz 文件路径")
-    parser.add_argument("--max_workers", type=int, default=None, help="并行工作进程数")
-    parser.add_argument("--seed", type=int, default=42, help="全局随机种子")
+    parser = argparse.ArgumentParser(description="Generate an SBI multiscale continuous-stride SDE dataset")
+    parser.add_argument("--num_trajectories", type=int, default=50000, help="Total number of simulated trajectories (default: 50000)")
+    parser.add_argument("--pairs_per_traj", type=int, default=200, help="Number of pairs sampled per trajectory (default: 200, 10M pairs total)")
+    parser.add_argument("--dimension", type=int, default=3, help="Simplex state dimension (default: 3)")
+    parser.add_argument("--sim_dt", type=float, default=0.005, help="EM integration step size (default: 0.005)")
+    parser.add_argument("--base_dt", type=float, default=0.01, help="Reference observation step size (default: 0.01)")
+    parser.add_argument("--t_end", type=float, default=6.0, help="Trajectory duration T (default: 6.0)")
+    parser.add_argument("--min_stride", type=float, default=1.0, help="Minimum continuous stride multiplier m_min (default: 1.0 -> tau=0.01)")
+    parser.add_argument("--max_stride", type=float, default=50.0, help="Maximum continuous stride multiplier m_max (default: 50.0 -> tau=0.50)")
+    parser.add_argument("--stride_sampling", type=str, default="log_uniform", choices=["uniform", "log_uniform"], help="Stride sampling distribution")
+    parser.add_argument("--save_path", type=str, default="data/dirichlet_sde_sbi.npz", help="Output NPZ file path")
+    parser.add_argument("--max_workers", type=int, default=None, help="Number of parallel worker processes")
+    parser.add_argument("--seed", type=int, default=42, help="Global random seed")
 
     args = parser.parse_args()
 

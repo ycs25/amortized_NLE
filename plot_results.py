@@ -9,16 +9,16 @@ import matplotlib.pyplot as plt
 
 def load_and_plot_fixed_pairs(
     results_dir: str = "data/same_param_fixed_pairs",
-    test_mode: Optional[str] = None,  # 可选: "same_param" 或 "random_param"，设为 None 则自动检测
+    test_mode: Optional[str] = None,  # Optional: "same_param" or "random_param"; None detects it automatically.
     save_path: str = "img/fixed_pairs_multi_stride_comparison.png",
 ):
     """
-    自动加载 cloud_results 目录下 fixed_pairs 模式的各个步幅分段结果并绘制综合误差对比图
+    Load fixed_pairs segment results for each stride in cloud_results and plot the combined error comparison.
     """
     npz_files = sorted(glob.glob(os.path.join(results_dir, "segment_*.npz")))
     if not npz_files:
         raise FileNotFoundError(
-            f"在目录 '{results_dir}' 中未找到任何 segment_*.npz 文件！"
+            f"No segment_*.npz files found in '{results_dir}'."
         )
 
     records = []
@@ -27,7 +27,7 @@ def load_and_plot_fixed_pairs(
     for npz_path in npz_files:
         json_path = npz_path.replace(".npz", "_summary.json")
         if not os.path.exists(json_path):
-            print(f"[跳过] 缺少对应的 summary json 文件: {json_path}")
+            print(f"[Skipped] Missing corresponding summary JSON file: {json_path}")
             continue
 
         with open(json_path, "r", encoding="utf-8") as f:
@@ -38,7 +38,7 @@ def load_and_plot_fixed_pairs(
         t_mode = cfg.get("test_mode", "unknown")
         stride = cfg.get("stride", None)
 
-        # 仅保留 fixed_pairs 且为固定步幅 m 的实验（过滤掉 irregular）
+        # Keep only fixed_pairs experiments with fixed stride m (exclude irregular experiments).
         if b_mode != "fixed_pairs" or not isinstance(stride, int):
             continue
 
@@ -51,7 +51,7 @@ def load_and_plot_fixed_pairs(
         post_means = data["post_means"]  # (N_trials, 1+d)
         map_ests = data["map_ests"] if "map_ests" in data else None
 
-        # 过滤有效轨迹并重新计算逐轨迹误差，以便绘制箱线图与误差分布
+        # Filter valid trajectories and recompute per-trajectory errors for box plots and distributions.
         valid_mask = ~np.isnan(post_means).any(axis=1) & ~np.isinf(
             post_means
         ).any(axis=1)
@@ -93,19 +93,19 @@ def load_and_plot_fixed_pairs(
 
     if not records:
         raise ValueError(
-            f"未找到符合 fixed_pairs 条件的有效实验记录 (检测到模式: {detected_modes}, 指定过滤: {test_mode})"
+            f"No valid fixed_pairs experiment records found (detected modes: {detected_modes}; requested filter: {test_mode})"
         )
 
-    # 如果目录下同时存在 same_param 和 random_param 且未手动指定，默认选第一个并提示
+    # If both same_param and random_param are present and no mode is specified, choose the first and notify the user.
     if test_mode is None and len(detected_modes) > 1:
         chosen_mode = sorted(list(detected_modes))[0]
         print(
-            f"[提示] 检测到多种测试模式 {detected_modes}，当前默认绘制 '{chosen_mode}'。"
-            f"如需绘制另一种，请传入参数 test_mode='...'"
+            f"[Info] Multiple test modes detected: {detected_modes}; defaulting to '{chosen_mode}'."
+            f"To plot another mode, pass test_mode='...'."
         )
         records = [r for r in records if r["test_mode"] == chosen_mode]
 
-    # 按步幅 stride 从小到大排序
+    # Sort strides from smallest to largest.
     records.sort(key=lambda x: x["stride"])
 
     active_mode = records[0]["test_mode"]
@@ -121,14 +121,14 @@ def load_and_plot_fixed_pairs(
         rf"$\alpha_{i+1}$" for i in range(dim_total - 1)
     ]
 
-    # ================= 打印汇总统计表 =================
+    # ================= Print summary statistics table =================
     print("\n" + "=" * 96)
     print(
-        f"Fixed-Pairs 模式多步幅误差汇总 | 测试模式: {active_mode} | 固定样本对数 N = {target_pairs}"
+        f"Fixed-Pairs multi-stride error summary | Test mode: {active_mode} | Fixed pair count N = {target_pairs}"
     )
     print("-" * 96)
     print(
-        f"{'步幅 m':<8} | {'跨度 tau':<10} | {'后验均值MRE':<12} | {'中位RE':<10} | {'MAP MRE':<10} | {'theta RMSE':<11} | {'alpha均RMSE':<12} | {f'{cov_pct}%覆盖率'}"
+        f"{'Stride m':<8} | {'Span tau':<10} | {'Posterior mean MRE':<12} | {'Median RE':<10} | {'MAP MRE':<10} | {'theta RMSE':<11} | {'Mean alpha RMSE':<12} | {f'{cov_pct}% coverage'}"
     )
     print("-" * 96)
     for r in records:
@@ -140,7 +140,7 @@ def load_and_plot_fixed_pairs(
         )
     print("=" * 96 + "\n")
 
-    # ================= 开始绘制 2x2 综合对比图 =================
+    # ================= Draw the 2x2 comparison figure =================
     plt.rcParams["axes.unicode_minus"] = False
     fig, axes = plt.subplots(2, 2, figsize=(15.5, 10.5), dpi=220)
     fig.suptitle(
@@ -151,7 +151,7 @@ def load_and_plot_fixed_pairs(
     )
 
     # ---------------------------------------------------------
-    # 子图 1 (左上): 整体参数相对误差 (MRE / Median / IQR / MAP)
+    # Subplot 1 (upper left): overall parameter relative error (MRE / Median / IQR / MAP).
     # ---------------------------------------------------------
     ax1 = axes[0, 0]
     post_mre = np.array([r["mean_post_re"] for r in records])
@@ -192,7 +192,7 @@ def load_and_plot_fixed_pairs(
             label="MAP Point MRE",
         )
 
-    # 标注最优步幅位置
+    # Mark the optimal stride.
     best_idx = int(np.argmin(post_mre))
     ax1.scatter(
         [taus[best_idx]],
@@ -230,7 +230,7 @@ def load_and_plot_fixed_pairs(
     ax1.legend(fontsize=9, loc="best")
 
     # ---------------------------------------------------------
-    # 子图 2 (右上): 逐轨迹相对误差分布箱线图 (观察长尾与方差收敛)
+    # Subplot 2 (upper right): per-trajectory relative-error distribution (long tails and variance convergence).
     # ---------------------------------------------------------
     ax2 = axes[0, 1]
     box_data = [r["per_trial_post_re"] for r in records]
@@ -263,7 +263,7 @@ def load_and_plot_fixed_pairs(
     ax2.grid(True, axis="y", linestyle=":", alpha=0.6)
 
     # ---------------------------------------------------------
-    # 子图 3 (左下): 各独立参数 (theta_drift vs alpha_i) 的 RMSE 对比
+    # Subplot 3 (lower left): RMSE comparison for individual parameters (theta_drift vs. alpha_i).
     # ---------------------------------------------------------
     ax3 = axes[1, 0]
     palette = ["#d62728", "#17becf", "#9467bd", "#8c564b", "#e377c2"]
@@ -296,7 +296,7 @@ def load_and_plot_fixed_pairs(
     ax3.legend(fontsize=9, loc="best")
 
     # ---------------------------------------------------------
-    # 子图 4 (右下): 全贝叶斯 90% HPD 经验覆盖率校准诊断
+    # Subplot 4 (lower right): empirical 90% HPD coverage calibration for full-Bayes inference.
     # ---------------------------------------------------------
     ax4 = axes[1, 1]
     theta_cov = np.array([r["empirical_coverage"][0] for r in records])
@@ -365,11 +365,11 @@ def load_and_plot_fixed_pairs(
     os.makedirs(os.path.dirname(os.path.abspath(save_path)), exist_ok=True)
     plt.savefig(save_path, dpi=220)
     plt.show()
-    print(f"[完成] 对比图表已保存至: {save_path}")
+    print(f"[Complete] Comparison figure saved to: {save_path}")
 
 
 if __name__ == "__main__":
-    # 如果目录下同时跑了 same_param 和 random_param，可通过 test_mode="same_param" 或 "random_param" 分别出图
+    # If both same_param and random_param are evaluated, pass test_mode="same_param" or "random_param" to plot separately.
     load_and_plot_fixed_pairs(
         results_dir="data/same_param_fixed_pairs",
         test_mode=None,

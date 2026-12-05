@@ -6,10 +6,10 @@ import matplotlib.pyplot as plt
 
 
 def load_all_segments(archive_dir: str = "./data"):
-    """扫描归档目录下所有的 segment_*.npz 与 summary.json"""
+    """Scan the archive directory for all segment_*.npz and summary.json files."""
     npz_files = sorted(glob.glob(os.path.join(archive_dir, "**", "segment_*.npz"), recursive=True))
     if not npz_files:
-        raise FileNotFoundError(f"在 '{archive_dir}' 及其子目录下未找到任何 segment_*.npz 文件！")
+        raise FileNotFoundError(f"No segment_*.npz files found in '{archive_dir}' or its subdirectories.")
 
     dataset = []
     for npz_path in npz_files:
@@ -23,7 +23,7 @@ def load_all_segments(archive_dir: str = "./data"):
         cfg = meta.get("config", {})
         stride = cfg.get("stride", None)
         if not isinstance(stride, int):
-            continue  # 跳过 irregular，专注步幅序列分析
+            continue  # Skip irregular data and focus on stride-sequence analysis.
 
         data = np.load(npz_path)
         true_params = data["true_params"]
@@ -51,7 +51,7 @@ def load_all_segments(archive_dir: str = "./data"):
             "q75_post_re": float(meta["q75_post_re"]) * 100.0,
             "rmse_mean": np.array(meta["rmse_mean"], dtype=float),
             "empirical_coverage": np.array(meta["empirical_coverage"], dtype=float) * 100.0,
-            # 逐轨迹原始细节，用于事后分层切片
+            # Per-trajectory details for subsequent stratified analysis.
             "true_params": t_val,
             "post_means": m_val,
             "hits": h_val,
@@ -60,30 +60,30 @@ def load_all_segments(archive_dir: str = "./data"):
             "trial_alpha_rmse": trial_alpha_rmse,
         })
 
-    # 打印已归档数据盘点
+    # Print the archive inventory.
     summary_map = {}
     for d in dataset:
         key = (d["test_mode"], d["budget_mode"])
         summary_map.setdefault(key, []).append(d["stride"])
 
     print("\n" + "=" * 75)
-    print(f"已扫描归档目录: {os.path.abspath(archive_dir)} (共加载 {len(dataset)} 个分段文件)")
+    print(f"Scanned archive directory: {os.path.abspath(archive_dir)} ({len(dataset)} segment files loaded)")
     for (tm, bm), strides in sorted(summary_map.items()):
-        print(f"  - [{tm:<12} | {bm:<13}] -> 已完成步幅 m = {sorted(strides)}")
+        print(f"  - [{tm:<12} | {bm:<13}] -> Completed strides m = {sorted(strides)}")
     print("=" * 75 + "\n")
     return dataset
 
 
 def plot_budget_comparison(dataset, test_mode: str = "same_param", save_dir: str = "analysis_plots"):
     """
-    分析 1: 对比 fixed_pairs (等样本量) vs fixed_horizon (等总时长)
-    剥离样本量缩水与时间尺度信噪比的影响
+    Analysis 1: Compare fixed_pairs (equal sample count) with fixed_horizon (equal total duration)
+    while controlling for sample shrinkage and time-scale signal-to-noise effects.
     """
     fp_recs = sorted([d for d in dataset if d["test_mode"] == test_mode and d["budget_mode"] == "fixed_pairs"], key=lambda x: x["stride"])
     fh_recs = sorted([d for d in dataset if d["test_mode"] == test_mode and d["budget_mode"] == "fixed_horizon"], key=lambda x: x["stride"])
 
     if not fp_recs or not fh_recs:
-        print(f"[跳过双预算对比] '{test_mode}' 模式下尚未同时集齐 fixed_pairs 和 fixed_horizon 数据。")
+        print(f"[Skipping dual-budget comparison] '{test_mode}' mode does not yet contain both fixed_pairs and fixed_horizon data.")
         return
 
     os.makedirs(save_dir, exist_ok=True)
@@ -91,7 +91,7 @@ def plot_budget_comparison(dataset, test_mode: str = "same_param", save_dir: str
     fig, axes = plt.subplots(1, 3, figsize=(17, 5.0), dpi=220)
     fig.suptitle(f"Budget Protocol Comparison: fixed_pairs vs. fixed_horizon ({test_mode})", fontsize=13.5, fontweight="bold")
 
-    # (a) 整体 MRE 对比
+    # (a) Overall MRE comparison.
     ax1 = axes[0]
     for recs, label, color, marker in [
         (fp_recs, "fixed_pairs (Constant N)", "#1f77b4", "o"),
@@ -115,7 +115,7 @@ def plot_budget_comparison(dataset, test_mode: str = "same_param", save_dir: str
     ax1.grid(True, which="both", ls=":", alpha=0.6)
     ax1.legend(fontsize=8.5)
 
-    # (b) theta_drift RMSE 对比
+    # (b) theta_drift RMSE comparison.
     ax2 = axes[1]
     for recs, label, color, marker in [
         (fp_recs, "fixed_pairs (θ RMSE)", "#1f77b4", "o"),
@@ -131,7 +131,7 @@ def plot_budget_comparison(dataset, test_mode: str = "same_param", save_dir: str
     ax2.grid(True, which="both", ls=":", alpha=0.6)
     ax2.legend(fontsize=8.5)
 
-    # (c) 90% HPD 经验覆盖率对比
+    # (c) Empirical 90% HPD coverage comparison.
     ax3 = axes[2]
     for recs, label, color, marker in [
         (fp_recs, "fixed_pairs Coverage", "#1f77b4", "o"),
@@ -153,21 +153,21 @@ def plot_budget_comparison(dataset, test_mode: str = "same_param", save_dir: str
     out_path = os.path.join(save_dir, f"compare_budgets_{test_mode}.png")
     plt.savefig(out_path, dpi=220)
     plt.close(fig)
-    print(f"[生成图表] 双预算对比图已保存至: {out_path}")
+    print(f"[Chart generated] Dual-budget comparison plot saved to: {out_path}")
 
 
 def plot_theta_stratified_analysis(dataset, budget_mode: str = "fixed_pairs", save_dir: str = "analysis_plots"):
     """
-    分析 2: 针对 random_param 结果，按真实漂移率 theta 分层切片 (低/中/高漂移)
-    并检验无量纲时间尺度 (theta * tau) 的最优窗口坍缩规律
+    Analysis 2: Stratify random_param results by true drift theta (low, medium, and high drift)
+    and test whether the dimensionless time scale theta * tau exhibits a collapse pattern.
     """
     recs = sorted([d for d in dataset if d["test_mode"] == "random_param" and d["budget_mode"] == budget_mode], key=lambda x: x["stride"])
     if not recs:
-        print(f"[跳过分层分析] 尚未找到 random_param + {budget_mode} 数据。")
+        print(f"[Skipping stratified analysis] No random_param + {budget_mode} data found.")
         return
 
     os.makedirs(save_dir, exist_ok=True)
-    # 基于所有切片共有的 theta 分布确定三分位阈值
+    # Determine tertile thresholds from the theta distribution shared by all slices.
     ref_thetas = recs[0]["true_params"][:, 0]
     q33, q67 = np.percentile(ref_thetas, [33.3, 66.7])
     bins = [
@@ -182,9 +182,9 @@ def plot_theta_stratified_analysis(dataset, budget_mode: str = "fixed_pairs", sa
 
     taus = np.array([r["tau"] for r in recs])
 
-    # 左图：物理时间跨度 tau vs 分层相对误差
+    # Left: physical time span tau vs. stratified relative error.
     ax1 = axes[0]
-    # 右图：无量纲演化度 (theta_group_mean * tau) vs 分层相对误差
+    # Right: dimensionless evolution measure (theta_group_mean * tau) vs. stratified relative error.
     ax2 = axes[1]
 
     for label, cond_fn, color, marker in bins:
@@ -227,17 +227,18 @@ def plot_theta_stratified_analysis(dataset, budget_mode: str = "fixed_pairs", sa
     out_path = os.path.join(save_dir, f"stratified_theta_{budget_mode}.png")
     plt.savefig(out_path, dpi=220)
     plt.close(fig)
-    print(f"[生成图表] θ 分层与无量纲坍缩图已保存至: {out_path}")
+    print(f"[Chart generated] Theta stratification and dimensionless-collapse plot saved to: {out_path}")
 
 
 if __name__ == "__main__":
-    # 只要把每次云端跑完的 segment_*.npz 和 summary.json 放进 archive_dir（支持多级子文件夹）即可自动聚合分析
+    # Place each completed cloud run's segment_*.npz and summary.json files in archive_dir
+    # (subdirectories are supported) to enable automatic aggregation.
     all_data = load_all_segments(archive_dir="./data")
 
-    # 1. 自动对比 fixed_pairs vs fixed_horizon（只要目录下集齐两组数据就会自动出图）
+    # 1. Automatically compare fixed_pairs vs. fixed_horizon when both datasets are available.
     plot_budget_comparison(all_data, test_mode="same_param", save_dir="analysis_plots")
     plot_budget_comparison(all_data, test_mode="random_param", save_dir="analysis_plots")
 
-    # 2. 自动对 random_param 结果按 θ 分层切片并做无量纲时间尺度检验
+    # 2. Stratify random_param results by theta and test dimensionless time-scale behavior.
     plot_theta_stratified_analysis(all_data, budget_mode="fixed_pairs", save_dir="analysis_plots")
     plot_theta_stratified_analysis(all_data, budget_mode="fixed_horizon", save_dir="analysis_plots")

@@ -22,7 +22,7 @@ def prepare_transition_pairs(
     timestamps: Optional[np.ndarray] = None
 ) -> Tuple[np.ndarray, np.ndarray, Union[float, np.ndarray]]:
     """
-    从连续仿真轨迹 X_traj 中提取 (x_t, x_next, tau) 状态转移对
+    Extract (x_t, x_next, tau) state-transition pairs from a continuous simulation trajectory.
     """
     if timestamps is not None:
         x_t = X_traj[:-1].astype(np.float32)
@@ -44,7 +44,7 @@ def prepare_transition_pairs(
         x_t = X_traj[:-stride:step].astype(np.float32)
         x_next = X_traj[stride::step].astype(np.float32)
     else:
-        raise ValueError(f"不支持的采样模式: {sample_mode}")
+        raise ValueError(f"Unsupported sampling mode: {sample_mode}")
 
     return x_t, x_next, tau_val
 
@@ -59,8 +59,9 @@ def build_fixed_pairs_for_trial(
     sample_mode: str = "subsampled"
 ) -> Tuple[np.ndarray, np.ndarray, float]:
     """
-    固定样本量模式 (fixed_pairs):
-    确保任意步幅 m 下都严格提供 target_pairs 个转移对，剥离“样本量缩水”对大跨度 tau 精度的干扰。
+    Fixed sample-count mode (fixed_pairs):
+    Ensure exactly target_pairs transition pairs for every stride m, isolating accuracy from
+    sample shrinkage at large tau.
     """
     dimension = len(alpha_true)
     tau_val = float(stride * dt)
@@ -100,7 +101,8 @@ def extract_irregular_trajectory_pairs(
     rng: Optional[np.random.Generator] = None
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
-    提取无重叠的【非均匀随机时间间隔】观测序列 tau ~ LogUniform(tau_min, tau_max)
+    Extract a non-overlapping observation sequence with irregular random intervals
+    tau ~ LogUniform(tau_min, tau_max).
     """
     if rng is None:
         rng = np.random.default_rng()
@@ -127,16 +129,16 @@ def extract_irregular_trajectory_pairs(
     return x_t, x_next, tau_vec
 
 
-# ================= 多进程 Worker 全局缓存（避免重复加载模型） =================
+# ================= Multiprocess worker global cache (avoid repeatedly loading the model) =================
 _WORKER_INFERENCER: Optional[BayesianSDEInferencer] = None
 
 
 def _init_worker(model_path: str, eval_chunk_size: int, num_gpus: int):
     """
-    进程池初始化函数：根据 worker 编号轮流绑定至可用 GPU (cuda:0, cuda:1, ...)
+    Process-pool initializer: assign worker indices in round-robin order to available GPUs (cuda:0, cuda:1, ...).
     """
     global _WORKER_INFERENCER
-    # 限制每个子进程内的 PyTorch/OpenMP 线程数为 1，避免多进程抢占 CPU 核心
+    # Limit each subprocess to one PyTorch/OpenMP thread to avoid CPU-core contention.
     torch.set_num_threads(1)
 
     if num_gpus > 0:
@@ -155,7 +157,7 @@ def _init_worker(model_path: str, eval_chunk_size: int, num_gpus: int):
 
 def _eval_single_trial_worker(task: Tuple) -> Dict[str, Any]:
     """
-    单条轨迹的并行推断子任务（支持跨多核 CPU + 多卡 GPU 并发执行）
+    Parallel inference subtask for one trajectory (supports multi-core CPU and multi-GPU execution).
     """
     (
         idx,
@@ -221,7 +223,8 @@ def save_segment_result(
     config_meta: Dict[str, Any]
 ):
     """
-    将单个步幅/分段测试的完整统计量与原始样本落盘保存（.npz + .json），防止云端超时丢失
+    Save complete statistics and raw samples for one stride or segment to .npz and .json files,
+    preventing loss when a cloud run times out.
     """
     os.makedirs(output_dir, exist_ok=True)
     npz_path = os.path.join(output_dir, f"segment_{tag}.npz")
@@ -268,7 +271,7 @@ def save_segment_result(
     with open(json_path, "w", encoding="utf-8") as f:
         json.dump(summary_json, f, indent=2, ensure_ascii=False)
 
-    print(f"  [已落盘] 分段结果保存至: {npz_path} & {json_path}")
+    print(f"  [Saved] Segment results written to: {npz_path} & {json_path}")
 
 
 def run_cloud_sbi_benchmark(
@@ -296,7 +299,7 @@ def run_cloud_sbi_benchmark(
     os.makedirs(output_dir, exist_ok=True)
     rng = np.random.default_rng(seed)
 
-    # 先在主进程轻量读取 metadata（用完立即释放显存，由 worker 各自绑定设备）
+    # First read metadata in the main process, release GPU memory, and let each worker bind a device.
     tmp_inf = BayesianSDEInferencer.from_checkpoint(checkpoint_path=model_path, device="cpu")
     dimension = tmp_inf.dimension
     metadata = tmp_inf.metadata
@@ -311,22 +314,22 @@ def run_cloud_sbi_benchmark(
     trained_tau_max = float(metadata.get("tau_max", max(taus)))
 
     budget_desc = (
-        f"fixed_pairs (各步幅严格固定 N_obs = {target_pairs} 对)"
+        f"fixed_pairs (exactly N_obs = {target_pairs} pairs per stride)"
         if budget_mode == "fixed_pairs"
-        else f"fixed_horizon (固定总时长 T = {trajectory_length}, N_obs = T/tau)"
+        else f"fixed_horizon (fixed total duration T = {trajectory_length}, N_obs = T/tau)"
     )
 
     print("\n" + "=" * 104)
-    print(f"      SBI 云端多进程/多GPU 分段基准评测 (轨迹数: {num_trials}, 参数模式: {test_mode})")
-    print(f"      计算资源分配    : {eff_workers} 并行进程 | 检测到 {num_gpus} 张 GPU")
-    print(f"      变量控制协议    : {budget_desc}")
-    print(f"      模型训练跨度    : tau in [{metadata.get('tau_min', 0.01):.4f}, {trained_tau_max:.4f}] | 缩放残差: {predict_scaled_residual}")
-    print(f"      MCMC 采样配置   : {num_posterior_samples} 样本 ({mcmc_chains} 链, warmup={mcmc_warmup}, thin={mcmc_thin})")
-    print(f"      当前批次步幅 m  : {eval_strides} -> tau = {[round(t, 4) for t in taus]}")
-    print(f"      分段结果目录    : {os.path.abspath(output_dir)}")
+    print(f"      SBI cloud multiprocess/multi-GPU segment benchmark (trajectories: {num_trials}, parameter mode: {test_mode})")
+    print(f"      Compute allocation: {eff_workers} parallel processes | {num_gpus} GPU(s) detected")
+    print(f"      Variable-control protocol: {budget_desc}")
+    print(f"      Training span: tau in [{metadata.get('tau_min', 0.01):.4f}, {trained_tau_max:.4f}] | scaled residual: {predict_scaled_residual}")
+    print(f"      MCMC configuration: {num_posterior_samples} samples ({mcmc_chains} chains, warmup={mcmc_warmup}, thin={mcmc_thin})")
+    print(f"      Current batch strides m: {eval_strides} -> tau = {[round(t, 4) for t in taus]}")
+    print(f"      Segment results directory: {os.path.abspath(output_dir)}")
     print("=" * 104)
 
-    # 1. 预先生成每个 trial 的真实参数与基础轨迹（确保不同分段批次间的随机种子完全可复现）
+    # 1. Pre-generate true parameters and base trajectories for every trial for reproducible seeds across batches.
     true_params_list = []
     base_trajectories = []
 
@@ -462,7 +465,7 @@ def run_cloud_sbi_benchmark(
             "avg_post_std": np.mean(post_std_mat[valid_mask], axis=0),
             "avg_hpd_width": np.mean(hpd_width_mat[valid_mask], axis=0),
             "empirical_coverage": np.mean(hits_mat[valid_mask], axis=0),
-            # 原始逐轨迹数据用于保存
+            # Raw per-trajectory data for saving.
             "raw_map_ests": map_mat,
             "raw_post_means": post_mean_mat,
             "raw_post_stds": post_std_mat,
@@ -474,7 +477,7 @@ def run_cloud_sbi_benchmark(
 
     results_by_stride: Dict[int, Dict[str, Any]] = {}
 
-    # 2. 逐个步幅跨度并行推断并即时保存分段结果
+    # 2. Run parallel inference for each stride and save segment results immediately.
     for stride in eval_strides:
         tau_val = stride * dt
         if budget_mode == "fixed_pairs":
@@ -510,7 +513,7 @@ def run_cloud_sbi_benchmark(
             config_meta={**config_meta, "stride": stride, "tau": tau_val}
         )
 
-    # 可选：非均匀随机间隔观测轨迹分段评测
+    # Optional: segment evaluation for irregular-random-interval observation trajectories.
     irregular_res = None
     if eval_irregular:
         irreg_pairs_batch = []
@@ -548,14 +551,14 @@ def run_cloud_sbi_benchmark(
             config_meta={**config_meta, "stride": "irregular", "tau_range": [min(taus), max(taus)]}
         )
 
-    # 3. 打印当前分段汇总表（不绘制总图）
+    # 3. Print the current segment summary table (without drawing a combined figure).
     cov_pct = int(round(credibility_level * 100))
     print("\n" + "=" * 112)
-    print(f"当前分段测试汇总 [{budget_mode}] | 有效均摊耗时含 {eff_workers} 进程并发加速")
+    print(f"Current segment summary [{budget_mode}] | effective amortized time includes {eff_workers}-process parallelism")
     print("-" * 112)
     h1 = (
-        f"{'步幅/模式':<11} | {'跨度 tau':<11} | {'样本N':<6} | {'MAP MRE':<9} | "
-        f"{'后验均值MRE':<11} | {'theta RMSE':<10} | {'alphaRMSE':<10} | {f'{cov_pct}%总覆盖':<10} | {'均摊耗时/条'}"
+        f"{'Stride/mode':<11} | {'Span tau':<11} | {'Sample N':<6} | {'MAP MRE':<9} | "
+        f"{'Posterior mean MRE':<11} | {'theta RMSE':<10} | {'alpha RMSE':<10} | {f'{cov_pct}% coverage':<10} | {'Sec/traj'}"
     )
     print(h1)
     print("-" * 112)
@@ -580,44 +583,44 @@ def run_cloud_sbi_benchmark(
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="云端多进程/多GPU 分段全贝叶斯多尺度基准评测")
-    parser.add_argument("--model_path", type=str, default="best_sbi_surrogate.pt", help="训练好的 sbi 替代模型路径")
-    parser.add_argument("--trials", type=int, default=30, help="独立评测轨迹数 (默认: 30)")
-    parser.add_argument("--mode", type=str, default="same_param", choices=["same_param", "random_param"], help="参数评测模式")
+    parser = argparse.ArgumentParser(description="Cloud multiprocess/multi-GPU segment benchmark for full-Bayes multiscale inference")
+    parser.add_argument("--model_path", type=str, default="best_sbi_surrogate.pt", help="Path to the trained sbi surrogate model")
+    parser.add_argument("--trials", type=int, default=30, help="Number of independent evaluation trajectories (default: 30)")
+    parser.add_argument("--mode", type=str, default="same_param", choices=["same_param", "random_param"], help="Parameter evaluation mode")
     parser.add_argument(
         "--budget_mode",
         type=str,
         default="fixed_pairs",
         choices=["fixed_pairs", "fixed_horizon"],
-        help="变量控制模式: fixed_pairs 或 fixed_horizon"
+        help="Variable-control mode: fixed_pairs or fixed_horizon"
     )
-    parser.add_argument("--target_pairs", type=int, default=100, help="fixed_pairs 模式下各步幅的固定样本对数 (默认: 100)")
+    parser.add_argument("--target_pairs", type=int, default=100, help="Fixed pair count per stride in fixed_pairs mode (default: 100)")
     parser.add_argument(
         "--sample_mode",
         type=str,
         default="subsampled",
         choices=["subsampled", "sliding", "strided_window"],
-        help="轨迹配对采样策略 (默认: subsampled)"
+        help="Trajectory-pair sampling strategy (default: subsampled)"
     )
     parser.add_argument(
         "--strides",
         type=int,
         nargs="+",
         default=[1, 2, 5, 10],
-        help="当前分段要测试的步幅列表 (例如: --strides 1 2 5 10 或 --strides 15 30 50)"
+        help="Strides to test in this segment (for example: --strides 1 2 5 10 or --strides 15 30 50)"
     )
-    parser.add_argument("--eval_irregular", action="store_true", help="是否同时评测非均匀随机间隔轨迹 (默认跳过，按需开启)")
-    parser.add_argument("--traj_len", type=float, default=10.0, help="基础轨迹时长 T (默认: 10.0)")
-    parser.add_argument("--dt", type=float, default=0.01, help="参考时间步长 (默认: 0.01)")
-    parser.add_argument("--num_samples", type=int, default=1000, help="每条轨迹的 MCMC 后验样本数 (默认: 1000)")
-    parser.add_argument("--mcmc_chains", type=int, default=48, help="并行 MCMC 链数 (云端推荐 48)")
-    parser.add_argument("--mcmc_warmup", type=int, default=100, help="MCMC 预热步数 (云端推荐 100)")
-    parser.add_argument("--mcmc_thin", type=int, default=2, help="MCMC 链稀疏化步长 (默认: 2)")
-    parser.add_argument("--skip_map", action="store_true", help="跳过 L-BFGS MAP 点估计以进一步提速")
-    parser.add_argument("--num_workers", type=int, default=4, help="并行进程数 (Kaggle 4核CPU推荐设为 4)")
-    parser.add_argument("--eval_chunk_size", type=int, default=32768, help="单次 GPU 前向分块上限")
-    parser.add_argument("--seed", type=int, default=2026, help="测试集随机种子")
-    parser.add_argument("--output_dir", type=str, default="cloud_results", help="分段测试结果输出目录")
+    parser.add_argument("--eval_irregular", action="store_true", help="Also evaluate irregular-random-interval trajectories (disabled by default)")
+    parser.add_argument("--traj_len", type=float, default=10.0, help="Base trajectory duration T (default: 10.0)")
+    parser.add_argument("--dt", type=float, default=0.01, help="Reference time step size (default: 0.01)")
+    parser.add_argument("--num_samples", type=int, default=1000, help="Number of MCMC posterior samples per trajectory (default: 1000)")
+    parser.add_argument("--mcmc_chains", type=int, default=48, help="Number of parallel MCMC chains (48 recommended for cloud)")
+    parser.add_argument("--mcmc_warmup", type=int, default=100, help="Number of MCMC warmup steps (100 recommended for cloud)")
+    parser.add_argument("--mcmc_thin", type=int, default=2, help="MCMC thinning interval (default: 2)")
+    parser.add_argument("--skip_map", action="store_true", help="Skip L-BFGS MAP estimation to improve speed")
+    parser.add_argument("--num_workers", type=int, default=4, help="Number of parallel processes (4 recommended for a 4-core Kaggle CPU)")
+    parser.add_argument("--eval_chunk_size", type=int, default=32768, help="Maximum GPU forward chunk size")
+    parser.add_argument("--seed", type=int, default=2026, help="Test-set random seed")
+    parser.add_argument("--output_dir", type=str, default="cloud_results", help="Segment-result output directory")
 
     args = parser.parse_args()
 

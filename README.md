@@ -1,0 +1,2 @@
+# Simulation-based Inference of Simplex Diffusion Parameters with Amortized NLE
+Using modern sbi methods (neural likelihood estimation as surrogate model of conditional density) on the Bayesian inference of the parameters of a stochastic differential equation on a Simplex.

@@ -23,10 +23,14 @@ from utility import (
 
 class DirichletSDEPotential(BasePotential):
     """
-    兼容 sbi 的全贝叶斯势能函数: log p(theta | X_obs) = log p(X_obs | theta) + log p(theta)
-    - 直接评估多尺度条件流替代模型在任意时间跨度 tau 下的精确马尔可夫转移对数似然
-    - 严格支持时间尺度归一化位移建模 (y_{t+tau} - y_t) / sqrt(tau) 的雅可比行列式修正
-    - 内置显存分块保护 (eval_chunk_size) 与观测特征预缓存，兼顾高吞吐与低显存占用
+    Full-Bayes potential function compatible with sbi:
+    log p(theta | X_obs) = log p(X_obs | theta) + log p(theta).
+    - Directly evaluates the exact Markov transition log-likelihood of the multiscale conditional-flow
+      surrogate at any time span tau.
+    - Includes the Jacobian correction for time-scale-normalized displacement
+      (y_{t+tau} - y_t) / sqrt(tau).
+    - Uses eval_chunk_size GPU-memory chunking and precomputed observation features for high
+      throughput with low memory usage.
     """
     def __init__(
         self,
@@ -47,7 +51,7 @@ class DirichletSDEPotential(BasePotential):
         self.use_prior = bool(use_prior)
         self.transform = SimplexTransform()
 
-        # 观测数据预缓存（避免 MCMC 数千次调用重复执行 Simplex -> R^{d-1} 变换）
+        # Precache observation features to avoid repeating the Simplex -> R^(d-1) transform across thousands of MCMC calls.
         self._cached_x_o_ptr: Optional[int] = None
         self._cached_y_t: Optional[torch.Tensor] = None
         self._cached_target: Optional[torch.Tensor] = None
@@ -56,14 +60,14 @@ class DirichletSDEPotential(BasePotential):
 
     def _prepare_observation_cache(self):
         """
-        将当前注入的观测数据 x_o 预转换为隐空间特征与总雅可比常数项:
+        Preprocess the injected observation x_o into latent-space features and the total Jacobian constant:
         log p_X(x_{t+tau} | x_t, theta, tau)
           = log p_phi(target | y_t, theta, log_tau)
             + log |det(dy_{t+tau} / dx_{t+tau})|
-            - 0.5 * (d - 1) * log(tau)   [当 predict_scaled_residual=True 时]
+            - 0.5 * (d - 1) * log(tau)   [when predict_scaled_residual=True]
         """
         if self.x_o is None:
-            raise ValueError("必须先通过 set_x() 或 set_default_x() 注入观测数据。")
+            raise ValueError("Observation data must be injected with set_x() or set_default_x() first.")
 
         curr_ptr = self.x_o.data_ptr()
         if self._cached_x_o_ptr == curr_ptr and self._cached_y_t is not None:
@@ -73,10 +77,10 @@ class DirichletSDEPotential(BasePotential):
         y_t = self.transform.to_real(x_t)
         y_next = self.transform.to_real(x_next)
 
-        # 1. Simplex -> R^{d-1} 变换的对数雅可比项
+        # 1. Log-Jacobian term for the Simplex -> R^(d-1) transform.
         simplex_log_jac = self.transform.log_abs_det_jacobian_x_to_y(x_next).sum()
 
-        # 2. 时间尺度归一化位移目标与缩放雅可比修正项
+        # 2. Time-scale-normalized displacement target and scaled-Jacobian correction.
         if self.predict_scaled_residual:
             tau_clamped = torch.clamp(tau, min=1e-8)
             target = (y_next - y_t) / torch.sqrt(tau_clamped)
@@ -93,8 +97,9 @@ class DirichletSDEPotential(BasePotential):
 
     def _compute_log_likelihood(self, theta: torch.Tensor) -> torch.Tensor:
         """
-        显存安全的分块向量化对数似然评估:
-        给定形状为 (B, 1+d) 的候选参数批次，返回每组参数下的全轨迹联合对数似然 (B,)
+        Memory-safe chunked vectorized log-likelihood evaluation:
+        Given candidate parameters with shape (B, 1+d), return the full-trajectory joint
+        log-likelihood for each parameter set, with shape (B,).
         """
         self._prepare_observation_cache()
         y_t = self._cached_y_t
@@ -118,7 +123,7 @@ class DirichletSDEPotential(BasePotential):
             theta_exp = theta[b0:b1].unsqueeze(1).expand(b_cur, N_obs, -1).reshape(b_cur * N_obs, -1)
 
             cond = build_condition_tensor(y_t=y_t_exp, theta=theta_exp, tau=tau_exp)
-            # sbi DensityEstimator.loss(x, condition) 返回逐样本 NLL = -log p(x | condition)
+            # sbi DensityEstimator.loss(x, condition) returns per-sample NLL = -log p(x | condition).
             log_probs_y = -self.flow_net.loss(target_exp, condition=cond).reshape(b_cur, N_obs)
             log_lik_chunks.append(log_probs_y.sum(dim=1) + total_log_jac)
 
@@ -139,10 +144,10 @@ class DirichletSDEPotential(BasePotential):
 
 class BayesianSDEInferencer:
     """
-    统一参数推断与全贝叶斯不确定性量化引擎:
-    - 点估计: 智能筛选多起点 L-BFGS 求解 MAP / MLE
-    - 全贝叶斯后验采样: sbi MCMCPosterior (Vectorized Slice / NUTS) 或 VIPosterior
-    - 不确定性量化: 后验均值、中位数、标准差与 HPD (Highest Posterior Density) 可信区间
+    Unified parameter-inference and full-Bayes uncertainty-quantification engine:
+    - Point estimates: multi-start L-BFGS optimization for MAP / MLE.
+    - Full-Bayes posterior sampling: sbi MCMCPosterior (Vectorized Slice / NUTS) or VIPosterior.
+    - Uncertainty quantification: posterior mean, median, standard deviation, and HPD intervals.
     """
     def __init__(
         self,
@@ -205,15 +210,15 @@ class BayesianSDEInferencer:
         max_iter: int = 100
     ) -> np.ndarray:
         """
-        智能筛选多起点 L-BFGS 求解 MAP (最大后验) 或 MLE (极大似然) 点估计:
-        先批量评估 candidate_pool_size 个先验候选点（利用显存分块一次前向完成），
-        挑选势能最高的 Top-K 个候选点作为 L-BFGS 初始起点，显著提升收敛速度与全局最优命中率。
+        Find MAP or MLE point estimates with intelligent multi-start L-BFGS:
+        batch-evaluate candidate_pool_size prior samples, use GPU-memory chunking for one forward pass,
+        and select the Top-K candidates with the highest potential as L-BFGS starting points.
         """
         use_prior = (mode.upper() == "MAP")
         potential = self.build_potential(use_prior=use_prior)
         potential.set_x(packed_x_o.to(self.device))
 
-        # 1. 批量粗筛高质量初始点
+        # 1. Batch-screen for high-quality initial points.
         n_pool = max(num_restarts, candidate_pool_size)
         with torch.no_grad():
             candidates = self.prior.sample((n_pool,))
@@ -228,7 +233,7 @@ class BayesianSDEInferencer:
             else:
                 init_thetas = candidates[:num_restarts]
 
-        # 2. 对筛选出的高潜力起点执行 L-BFGS 局部精修
+        # 2. Locally refine the selected high-potential points with L-BFGS.
         transform_to_box = biject_to(self.prior.support)
         best_val = -float("inf")
         best_theta = init_thetas[0].detach().cpu().numpy()
@@ -277,7 +282,8 @@ class BayesianSDEInferencer:
         thin: int = 2
     ):
         """
-        构建标准 sbi Posterior 对象，可直接传入 sbi.diagnostics.run_tarp / run_sbc
+        Construct a standard sbi Posterior object that can be passed directly to
+        sbi.diagnostics.run_tarp or run_sbc.
         """
         potential = self.build_potential(use_prior=True)
         cpu_prior = build_box_prior(
@@ -304,7 +310,7 @@ class BayesianSDEInferencer:
                 device=str(self.device)
             )
         else:
-            raise ValueError(f"不支持的推断模式: {inference_method}")
+            raise ValueError(f"Unsupported inference mode: {inference_method}")
 
     def sample_posterior(
         self,
@@ -317,8 +323,9 @@ class BayesianSDEInferencer:
         num_candidate_samples: int = 1024
     ) -> torch.Tensor:
         """
-        执行全贝叶斯 MCMC 后验采样，返回形状为 (num_samples, 1+d) 的后验样本张量。
-        默认采用 16 条向量化切片链 + thin=2，兼顾采样速度与低链内自相关。
+        Run full-Bayes MCMC posterior sampling and return posterior samples with shape (num_samples, 1+d).
+        The default uses 16 vectorized slice chains with thin=2 for a balance of sampling speed
+        and low within-chain autocorrelation.
         """
         posterior = self.build_posterior(
             inference_method="mcmc",
@@ -342,7 +349,7 @@ class BayesianSDEInferencer:
         credibility_level: float = 0.90
     ) -> Dict[str, np.ndarray]:
         """
-        计算全贝叶斯后验统计量与最小体积 HPD (Highest Posterior Density) 可信区间
+        Compute full-Bayes posterior statistics and minimum-volume HPD credible intervals.
         """
         arr = samples.detach().cpu().numpy() if isinstance(samples, torch.Tensor) else np.asarray(samples)
         n_samples, param_dim = arr.shape
@@ -378,8 +385,9 @@ def evaluate_empirical_coverage(
     credibility_level: float = 0.90
 ) -> Dict[str, Any]:
     """
-    全贝叶斯校准与覆盖率检验 (Simulation-Based Coverage & TARP):
-    从先验采样 num_trials 组真实参数并模拟观测轨迹，检验 90% HPD 可信区间的实际命中率。
+    Full-Bayes calibration and coverage check (Simulation-Based Coverage & TARP):
+    Draw num_trials true parameter sets from the prior, simulate observation trajectories,
+    and verify empirical hit rates for 90% HPD credible intervals.
     """
     thetas_true = inferencer.prior.sample((num_trials,))
     hits = np.zeros((num_trials, 1 + inferencer.dimension), dtype=bool)
@@ -430,11 +438,11 @@ def evaluate_empirical_coverage(
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="基于 sbi 的全贝叶斯多尺度 SDE 参数推断与不确定性量化")
+    parser = argparse.ArgumentParser(description="Full-Bayes multiscale SDE parameter inference and uncertainty quantification with sbi")
     parser.add_argument("--model_path", type=str, default="model/best_sbi_surrogate.pt")
     parser.add_argument("--theta_true", type=float, default=2.5)
     parser.add_argument("--alpha_true", type=float, nargs="+", default=[1.2, 0.8, 1.5])
-    parser.add_argument("--stride", type=int, default=30, help="观测步幅倍率 m (支持任意跨度)")
+    parser.add_argument("--stride", type=int, default=30, help="Observation stride multiplier m (supports arbitrary spans)")
     parser.add_argument("--traj_len", type=float, default=15.0)
     parser.add_argument("--dt", type=float, default=0.01)
     parser.add_argument("--num_samples", type=int, default=1000)
@@ -444,7 +452,7 @@ if __name__ == "__main__":
     true_alpha = np.array(args.alpha_true, dtype=np.float64)
     true_params = np.concatenate([[args.theta_true], true_alpha])
 
-    # 1. 生成非平衡态测试轨迹
+    # 1. Generate a non-equilibrium test trajectory.
     sim = DirichletDiffusionSimulator(theta=args.theta_true, alpha=true_alpha)
     x0 = sample_uniform_simplex(len(true_alpha))
     X_test, _, _, _ = sim.simulate(trange=(0.0, args.traj_len), dt=args.dt, start=x0)
@@ -452,7 +460,7 @@ if __name__ == "__main__":
     x_t, x_next, tau = trajectory_to_nonoverlapping_pairs(X_test, dt=args.dt, stride=args.stride)
     packed_obs = pack_observations(x_t, x_next, tau)
 
-    # 2. 加载 sbi 替代模型推断器
+    # 2. Load the sbi surrogate inference engine.
     inferencer = BayesianSDEInferencer.from_checkpoint(
         checkpoint_path=args.model_path,
         eval_chunk_size=args.eval_chunk_size
@@ -460,15 +468,15 @@ if __name__ == "__main__":
 
     tau_val = args.stride * args.dt
     print(
-        f"测试跨度 tau={tau_val:.3f} (m={args.stride}) | "
-        f"缩放残差模式: {inferencer.predict_scaled_residual}"
+        f"Test span tau={tau_val:.3f} (m={args.stride}) | "
+        f"Scaled residual mode: {inferencer.predict_scaled_residual}"
     )
 
-    # 3. MAP 点估计
+    # 3. MAP point estimate.
     map_est = inferencer.point_estimate(packed_obs, mode="MAP", num_restarts=4)
     rel_err_map = float(np.linalg.norm(map_est - true_params) / np.linalg.norm(true_params))
 
-    # 4. 全贝叶斯 MCMC 后验采样与 90% HPD 可信区间
+    # 4. Full-Bayes MCMC posterior sampling with a 90% HPD credible interval.
     post_samples = inferencer.sample_posterior(
         packed_x_o=packed_obs,
         num_samples=args.num_samples,
@@ -481,9 +489,9 @@ if __name__ == "__main__":
     rel_err_mean = float(np.linalg.norm(summary["mean"] - true_params) / np.linalg.norm(true_params))
 
     param_names = ["theta_drift"] + [f"alpha_{i+1}" for i in range(len(true_alpha))]
-    print(f"\n观测步幅 m={args.stride} (tau={tau_val:.3f}) 全贝叶斯推断结果:")
+    print(f"\nFull-Bayes inference results for stride m={args.stride} (tau={tau_val:.3f}):")
     print("=" * 80)
-    print(f"{'参数':<14} | {'真实值':<8} | {'MAP估计':<9} | {'后验均值±标准差':<18} | {'90% HPD 可信区间'}")
+    print(f"{'Parameter':<14} | {'True':<8} | {'MAP estimate':<9} | {'Posterior mean +/- std':<18} | {'90% HPD interval'}")
     print("-" * 80)
     for idx, name in enumerate(param_names):
         m_val = summary["mean"][idx]
@@ -491,4 +499,4 @@ if __name__ == "__main__":
         lo, hi = summary["hpd_low"][idx], summary["hpd_high"][idx]
         print(f"{name:<14} | {true_params[idx]:<8.4f} | {map_est[idx]:<9.4f} | {m_val:6.4f} ± {s_val:6.4f}   | [{lo:.4f}, {hi:.4f}]")
     print("=" * 80)
-    print(f"MAP 相对误差: {rel_err_map:.2%} | 后验均值相对误差: {rel_err_mean:.2%}")
+    print(f"MAP relative error: {rel_err_map:.2%} | Posterior mean relative error: {rel_err_mean:.2%}")
